@@ -122,6 +122,30 @@ textarea:focus { border-color: var(--accent); }
   let engine = null;
   let usingBrowser = false;
   let loadingBrowser = false;   // don't let the router poll overwrite the progress pill
+  // In-browser routing: easy questions go to a tiny model, harder ones to FALLBACK_MODEL.
+  // Difficulty comes from the router's own analyzer; if it can't load, everything goes to FALLBACK_MODEL.
+  const SMALL_MODEL = 'Qwen2.5-0.5B-Instruct-q4f16_1-MLC';
+  const SMALL_LABEL = 'Qwen2.5 0.5B';
+  const WORK_TASK = /code|debug|math|design|analysis/i;
+  let webllmLib = null;
+  let smallEngine = null;
+
+  async function pickEngine(text, meta) {
+    let analysis = null;
+    try {
+      const { QueryAnalyzer } = await import('../js/analyzer.js');
+      analysis = new QueryAnalyzer().analyze(text);
+    } catch {}
+    if (!analysis || analysis.complexity >= 0.15 || WORK_TASK.test(String(analysis.primaryTask))) {
+      return { engine, label: FALLBACK_LABEL, why: analysis ? `harder ask (difficulty ${analysis.complexity.toFixed(2)})` : 'default model' };
+    }
+    if (!smallEngine) {
+      smallEngine = await webllmLib.CreateMLCEngine(SMALL_MODEL, {
+        initProgressCallback: (r) => { meta.textContent = `loading ${SMALL_LABEL}: ${Math.round((r.progress || 0) * 100)}%`; },
+      });
+    }
+    return { engine: smallEngine, label: SMALL_LABEL, why: `easy ask (difficulty ${analysis.complexity.toFixed(2)})` };
+  }
 
   function setPill(text, state) {
     const pill = $('#status');
@@ -140,6 +164,7 @@ textarea:focus { border-color: var(--accent); }
     loadingBrowser = true;
     try {
       const webllm = await import(WEBLLM_URL);
+      webllmLib = webllm;
       engine = await webllm.CreateMLCEngine(FALLBACK_MODEL, {
         initProgressCallback: (r) => {
           const pct = Math.round((r.progress || 0) * 100);
@@ -250,7 +275,7 @@ textarea:focus { border-color: var(--accent); }
     const fb = el('div', 'fallback');
     const btn = el('button', 'send', `No router? Chat now with ${FALLBACK_LABEL} in your browser`);
     btn.type = 'button';
-    const note = el('div', 'meta', 'Free fallback model: runs on your GPU (WebGPU), about a 0.7 GB one-time download, cached after. Nothing leaves your device.');
+    const note = el('div', 'meta', 'Free fallback model: runs on your GPU (WebGPU), about a 0.7 GB one-time download, cached after. Easy questions are routed to Qwen2.5 0.5B, a second, smaller one-time download. Nothing leaves your device.');
     btn.addEventListener('click', () => startBrowserModel(btn, note));
     fb.append(btn, note);
     box.appendChild(fb);
@@ -336,13 +361,14 @@ textarea:focus { border-color: var(--accent); }
     let answer = '';
     try {
       if (usingBrowser) {
-        const chunks = await engine.chat.completions.create({ messages: history, stream: true });
+        const pick = await pickEngine(text, meta);
+        const chunks = await pick.engine.chat.completions.create({ messages: history, stream: true });
         for await (const ch of chunks) {
           const d = ch.choices?.[0]?.delta?.content;
           if (d) { answer += d; renderText(body, answer); bot.scrollIntoView({ block: 'end' }); }
         }
         history.push({ role: 'assistant', content: answer });
-        meta.textContent = ['in your browser', FALLBACK_LABEL, `${((performance.now() - t0) / 1000).toFixed(1)}s`, 'fallback: no router reachable'].join(' · ');
+        meta.textContent = ['in your browser', pick.label, `${((performance.now() - t0) / 1000).toFixed(1)}s`, `routed: ${pick.why}`].join(' · ');
         if (!answer) body.textContent = '(empty answer)';
         return;
       }
